@@ -17,6 +17,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -71,6 +72,7 @@ public final class PreviewLayoutlibCallback extends LayoutlibCallback {
         List<String> rInnerClassNames = projectClassLoader.getRInnerClassNames();
         int registered = 0;
         int assigned = 0;
+        Map<Field, ResourceReference> unassigned = new LinkedHashMap<>();
         // Register or assign IDs for all pre-discovered non-styleable R$* classes (including attr)
         // without re-opening classpath JARs on every render.
         for (String className : rInnerClassNames) {
@@ -95,10 +97,7 @@ public final class PreviewLayoutlibCallback extends LayoutlibCallback {
                     int id = field.getInt(null);
                     if (id == 0) {
                         if (!Modifier.isFinal(mods)) {
-                            id = rClassRegistry.getOrGenerateResourceId(ref);
-                            field.setInt(null, id);
-                            assigned++;
-                            registered++;
+                            unassigned.put(field, ref);
                         }
                         continue;
                     }
@@ -106,6 +105,15 @@ public final class PreviewLayoutlibCallback extends LayoutlibCallback {
                     registered++;
                 }
             } catch (Throwable ignored) {
+            }
+        }
+        // A later R class may supply the linked ID for a zero-initialized field.
+        for (Map.Entry<Field, ResourceReference> entry : unassigned.entrySet()) {
+            try {
+                entry.getKey().setInt(null, rClassRegistry.getOrGenerateResourceId(entry.getValue()));
+                assigned++;
+                registered++;
+            } catch (IllegalAccessException ignored) {
             }
         }
         projectClassLoader.markRClassesIndexed();

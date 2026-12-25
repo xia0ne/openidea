@@ -704,16 +704,18 @@ public final class BridgeHost {
                 if (session == null) {
                     throw new IllegalStateException("Bridge.createSession returned null");
                 }
-                if (isCompose) {
-                    RenderSessionCleaner.enableComposeHotReloadMode(classLoader);
-                }
                 Result createResult = session.getResult();
                 if (createResult != null && !createResult.isSuccess()) {
-                    System.err.println("[preview] createSession status=" + createResult.getStatus()
-                            + " msg=" + createResult.getErrorMessage());
-                    if (createResult.getException() != null) {
-                        createResult.getException().printStackTrace(System.err);
+                    Throwable cause = createResult.getException();
+                    String message = createResult.getErrorMessage();
+                    if ((message == null || message.isBlank()) && cause != null) {
+                        message = cause.toString();
                     }
+                    throw new IllegalStateException(
+                            "Bridge.createSession failed (status=" + createResult.getStatus() + "): " + message, cause);
+                }
+                if (isCompose) {
+                    RenderSessionCleaner.enableComposeHotReloadMode(classLoader);
                 }
                 Result result = isCompose ? ComposeSession.advanceAndRender(session, log) : session.render();
                 if (isCompose) {

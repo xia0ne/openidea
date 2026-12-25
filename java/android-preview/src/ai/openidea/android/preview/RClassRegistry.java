@@ -7,12 +7,12 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.objectweb.asm.ClassWriter;
@@ -30,22 +30,23 @@ import org.objectweb.asm.Opcodes;
 public final class RClassRegistry {
     private static final Pattern MANIFEST_PACKAGE = Pattern.compile("\\bpackage\\s*=\\s*\"([^\"]+)\"");
 
-    private final Map<Integer, ResourceReference> idToRef = new ConcurrentHashMap<>();
-    private final Map<ResourceReference, Integer> refToId = new ConcurrentHashMap<>();
-    private final AtomicInteger nextId = new AtomicInteger(0x7f01_0001);
+    private final Map<Integer, ResourceReference> idToRef = new HashMap<>();
+    private final Map<ResourceReference, Integer> refToId = new HashMap<>();
+    // Keep preview-only IDs outside the application package (0x7f).
+    private int nextId = 0x7e01_0001;
 
-    // pkg -> (typeName -> (fieldName -> int value))
-    private final Map<String, Map<String, Map<String, Integer>>> intFields = new ConcurrentHashMap<>();
+    // AAR IDs are local to the library build. Resolve names after indexing the linked R classes.
+    private final Map<String, Map<String, Set<String>>> intFields = new ConcurrentHashMap<>();
     // pkg -> (styleableName -> int[] attr ids)
     private final Map<String, Map<String, int[]>> styleableArrays = new ConcurrentHashMap<>();
     // pkg -> (styleable_attr -> index)
     private final Map<String, Map<String, Integer>> styleableIndices = new ConcurrentHashMap<>();
 
-    public ResourceReference resolveResourceId(int id) {
+    public synchronized ResourceReference resolveResourceId(int id) {
         return idToRef.get(id);
     }
 
-    public int getOrGenerateResourceId(ResourceReference ref) {
+    public synchronized int getOrGenerateResourceId(ResourceReference ref) {
         if (ref == null) {
             return 0;
         }
@@ -65,17 +66,30 @@ public final class RClassRegistry {
                 return existing;
             }
         }
-        int id = nextId.getAndIncrement();
+        int id = allocateId();
         registerMapping(id, normalized);
         return id;
     }
 
-    public void registerMapping(int id, ResourceReference ref) {
+    private synchronized int allocateId() {
+        while (idToRef.containsKey(nextId)) {
+            nextId++;
+        }
+        return nextId++;
+    }
+
+    public synchronized void registerMapping(int id, ResourceReference ref) {
         if (id == 0 || ref == null) {
             return;
         }
-        idToRef.putIfAbsent(id, ref);
-        refToId.putIfAbsent(ref, id);
+        ResourceReference oldRef = idToRef.put(id, ref);
+        if (oldRef != null && !oldRef.equals(ref)) {
+            refToId.remove(oldRef);
+        }
+        Integer oldId = refToId.put(ref, id);
+        if (oldId != null && oldId != id) {
+            idToRef.remove(oldId);
+        }
     }
 
     public void indexExplodedAars(List<Path> aarResDirs) {
@@ -118,16 +132,12 @@ public final class RClassRegistry {
 
     private int parseRTxt(String pkg, Path rTxt) throws IOException {
         List<String> lines = Files.readAllLines(rTxt, StandardCharsets.UTF_8);
-        Map<String, Map<String, Integer>> pkgTypes =
+        Map<String, Set<String>> pkgTypes =
                 intFields.computeIfAbsent(pkg, k -> new ConcurrentHashMap<>());
         Map<String, int[]> pkgArrays =
                 styleableArrays.computeIfAbsent(pkg, k -> new ConcurrentHashMap<>());
         Map<String, Integer> pkgIndices =
                 styleableIndices.computeIfAbsent(pkg, k -> new ConcurrentHashMap<>());
-
-        // Temporary storage to backfill 0 entries in int[] styleable arrays using their index entries.
-        Map<String, int[]> localArrays = new LinkedHashMap<>();
-        List<String[]> styleableIndexLines = new ArrayList<>();
 
         int count = 0;
         for (String raw : lines) {
@@ -153,7 +163,6 @@ public final class RClassRegistry {
                         arr[i] = parseIntLiteral(parts[i].trim());
                     }
                 }
-                localArrays.put(name, arr);
                 pkgArrays.put(name, arr);
                 count++;
                 continue;
@@ -165,54 +174,37 @@ public final class RClassRegistry {
             }
             String typeName = parts[1];
             String fieldName = parts[2];
-            int rawVal = parseIntLiteral(parts[3]);
-
             if ("styleable".equals(typeName)) {
-                pkgIndices.put(fieldName, rawVal);
-                styleableIndexLines.add(new String[] { fieldName, String.valueOf(rawVal) });
-                count++;
-                continue;
+                pkgIndices.put(fieldName, parseIntLiteral(parts[3]));
+            } else {
+                pkgTypes.computeIfAbsent(typeName, k -> ConcurrentHashMap.newKeySet()).add(fieldName);
             }
-
-            ResourceType type = ResourceType.fromClassName(typeName);
-            int id = rawVal;
-            if (type != null) {
-                ResourceReference ref = new ResourceReference(ResourceNamespace.RES_AUTO, type, fieldName);
-                if (id == 0) {
-                    id = getOrGenerateResourceId(ref);
-                } else {
-                    registerMapping(id, ref);
-                }
-            } else if (id == 0) {
-                id = nextId.getAndIncrement();
-            }
-            pkgTypes.computeIfAbsent(typeName, k -> new ConcurrentHashMap<>()).put(fieldName, id);
             count++;
         }
+        return count;
+    }
 
-        // Backfill 0 entries in styleable int[] arrays with allocated attr IDs.
-        for (String[] entry : styleableIndexLines) {
-            String full = entry[0];
-            int idx = Integer.parseInt(entry[1]);
-            for (Map.Entry<String, int[]> arrEntry : localArrays.entrySet()) {
-                String styleableName = arrEntry.getKey();
-                String prefix = styleableName + "_";
-                if (!full.startsWith(prefix)) {
+    private Map<String, int[]> resolveStyleables(String pkg, Map<String, Integer> indices) {
+        Map<String, int[]> arrays = new LinkedHashMap<>();
+        styleableArrays.getOrDefault(pkg, Map.of()).forEach((name, ids) -> arrays.put(name, ids.clone()));
+        // Keep framework IDs and index constants, but re-link both zero and legacy app attr IDs.
+        for (Map.Entry<String, Integer> entry : indices.entrySet()) {
+            String field = entry.getKey();
+            int index = entry.getValue();
+            for (int split = field.lastIndexOf('_'); split > 0; split = field.lastIndexOf('_', split - 1)) {
+                int[] ids = arrays.get(field.substring(0, split));
+                if (ids == null) {
                     continue;
                 }
-                int[] arr = arrEntry.getValue();
-                if (idx >= 0 && idx < arr.length && arr[idx] == 0) {
-                    String attrName = full.substring(prefix.length());
-                    if (!attrName.startsWith("android_")) {
-                        ResourceReference attrRef =
-                                new ResourceReference(ResourceNamespace.RES_AUTO, ResourceType.ATTR, attrName);
-                        arr[idx] = getOrGenerateResourceId(attrRef);
-                    }
+                String name = field.substring(split + 1);
+                if (index >= 0 && index < ids.length && !name.startsWith("android_")) {
+                    ids[index] = getOrGenerateResourceId(
+                            new ResourceReference(ResourceNamespace.RES_AUTO, ResourceType.ATTR, name));
                 }
                 break;
             }
         }
-        return count;
+        return arrays;
     }
 
     private static int parseIntLiteral(String token) {
@@ -266,12 +258,16 @@ public final class RClassRegistry {
             return null;
         }
         if ("styleable".equals(typeName)) {
-            return emitStyleableClass(
-                    className,
-                    styleableArrays.getOrDefault(pkg, Map.of()),
-                    styleableIndices.getOrDefault(pkg, Map.of()));
+            Map<String, Integer> indices = styleableIndices.getOrDefault(pkg, Map.of());
+            return emitStyleableClass(className, resolveStyleables(pkg, indices), indices);
         }
-        Map<String, Integer> fields = intFields.getOrDefault(pkg, Map.of()).getOrDefault(typeName, Map.of());
+        ResourceType type = ResourceType.fromClassName(typeName);
+        Map<String, Integer> fields = new LinkedHashMap<>();
+        for (String name : intFields.getOrDefault(pkg, Map.of()).getOrDefault(typeName, Set.of())) {
+            int id = type == null ? allocateId() : getOrGenerateResourceId(
+                    new ResourceReference(ResourceNamespace.RES_AUTO, type, name));
+            fields.put(name, id);
+        }
         return emitIntFieldsClass(className, fields);
     }
 
